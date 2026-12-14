@@ -451,11 +451,19 @@
   };
   var EXAM_KW = ["추가검사","재검사","정밀검사","추적검사","경과관찰","의심","의증","필요소견","결절","용종","소견"];
 
+  /* 상병코드 정규화: 점 없는 4·5자리(J069, G3184)도 J06.9, G31.84로 */
+  function normalizeCode(raw){
+    var m = String(raw||"").toUpperCase().match(/\b([A-Z])(\d{2})(?:\.(\d+)|(\d{1,2}))?\b/);
+    if(!m) return "";
+    var sub = m[3] || m[4] || "";
+    return m[1] + m[2] + (sub ? "." + sub : "");
+  }
   function parseCode(code){
     if(!code) return null;
-    var m = String(code).trim().toUpperCase().match(/^([A-Z])(\d{2})(?:\.(\d+))?/);
+    var m = String(code).trim().toUpperCase().match(/^([A-Z])(\d{2})(?:\.(\d+)|(\d+))?/);
     if(!m) return null;
-    return {letter:m[1], value:+m[2] + (m[3] ? +("0."+m[3]) : 0)};
+    var sub = m[3] || m[4] || "";
+    return {letter:m[1], value:+m[2] + (sub ? +("0."+sub) : 0)};
   }
   function codeMatch(code, specs){
     var c = parseCode(code);
@@ -536,7 +544,7 @@
       end: r.end || "",
       ongoing: !!r.ongoing,
       dept: r.dept || "",
-      code: (r.code || "").toUpperCase(),
+      code: normalizeCode(r.code) || (r.code || "").toUpperCase(),
       name: r.name || "",
       vtype: r.vtype || null,
       visitDays: r.visitDays != null ? +r.visitDays || 0 : null,
@@ -672,7 +680,14 @@
   function levelIdx(id){ for(var i=0;i<LEVELS.length;i++) if(LEVELS[i].id===id) return i; return 4; }
 
   function groundText(g, detail){
-    return {name:g.name, detail:detail || (fmtD(g.first) + (g.last!==g.first ? " ~ " + fmtD(g.last) : ""))};
+    var dateDetail = fmtD(g.first) + (g.last!==g.first ? " ~ " + fmtD(g.last) : "");
+    if(detail){
+      var nameKey = (g.name||"").replace(/\s+/g,"");
+      detail = detail.split(/\s*·\s*|\s*,\s*/).filter(function(part){
+        return part && part.replace(/\s+/g,"") !== nameKey;
+      }).join(" · ");
+    }
+    return {name:g.name, detail:detail || dateDetail};
   }
 
   function evaluate(basisId, groups, planInfo){
@@ -1023,7 +1038,8 @@
     }
     var sorted = records.slice().sort(function(a,b){ return recStart(b)-recStart(a); });
     body.innerHTML = sorted.map(function(r){
-      var diseases = matchAny(r, D11).map(function(id){ return DISEASES[id].label; });
+      var diseases = matchAny(r, D11).map(function(id){ return DISEASES[id].label; })
+        .filter(function(d){ return d.replace(/\s+/g,"") !== (r.name||"").replace(/\s+/g,""); });
       var meta = [fmtD(recStart(r))];
       if(r.dept) meta.push(r.dept);
       meta.push(vtypeLabel(r.vtype));
@@ -1177,7 +1193,9 @@
     var code = document.getElementById("fCode").value.trim().toUpperCase();
     if(!date) return fail("진료일자를 입력해 주십시오.");
     if(!name) return fail("상병명을 입력해 주십시오.");
-    if(code && !parseCode(code)) return fail("상병코드 형식을 확인해 주십시오. 예: I10, E11.9");
+    if(code && !/^[A-Z]\d{2}(?:\.\d+|\d{1,2})?$/.test(code))
+      return fail("상병코드 형식을 확인해 주십시오. 예: I10, E11.9, J069");
+    code = normalizeCode(code);
     var visitRaw = document.getElementById("fVisitDays").value;
     var medRaw = document.getElementById("fMedDays").value;
     var rec = {
@@ -1249,8 +1267,7 @@
     return false;
   }
   function findCode(text){
-    var m = String(text||"").toUpperCase().match(/\b([A-Z]\d{2}(?:\.\d+)?)\b/);
-    return m ? m[1] : "";
+    return normalizeCode(text);
   }
 
   /* 원본 행 {name,code,dept,date,end,form,visit,admit,med} → 기록 변환 (완전 중복만 제거) */
@@ -1259,21 +1276,30 @@
     entries.forEach(function(en){
       if(!en.name || !en.date) return;
       var form = en.form || "";
+      var formKey = form.replace(/\s+/g, "");
+      var exactType = {"외래":"outpatient", "입원":"admission", "수술":"surgery",
+                       "투약":"medication", "조제":"medication", "검사":"exam"}[formKey];
       var vtype, visitDays;
-      if(en.admit > 0 || form.indexOf("입원") >= 0){
-        vtype = "admission"; visitDays = en.admit || en.visit || 1;
+      if(exactType){
+        vtype = exactType;
+      }else if(en.admit > 0 || form.indexOf("입원") >= 0){
+        vtype = "admission";
       }else if(en.name.indexOf("수술") >= 0 || form.indexOf("수술") >= 0){
-        vtype = "surgery"; visitDays = en.admit || 0;
-      }else if(form.indexOf("조제") >= 0 || form.indexOf("약국") >= 0){
-        vtype = "medication"; visitDays = 0;
+        vtype = "surgery";
+      }else if(form.indexOf("조제") >= 0 || form.indexOf("투약") >= 0 || form.indexOf("약국") >= 0){
+        vtype = "medication";
       }else if(form.indexOf("검사") >= 0){
-        vtype = "exam"; visitDays = en.visit || 1;
+        vtype = "exam";
       }else{
-        vtype = "outpatient"; visitDays = en.visit || 1;
+        vtype = "outpatient";
       }
+      if(vtype === "admission") visitDays = en.admit || en.visit || 1;
+      else if(vtype === "surgery") visitDays = en.admit || (en.visit > 1 ? en.visit : 0);
+      else if(vtype === "medication") visitDays = 0;
+      else visitDays = en.visit || 1;
       var rec = {
         id: uid(), date: en.date, end: en.end || "", ongoing: false,
-        dept: en.dept || "", code: (en.code || "").toUpperCase(), name: en.name,
+        dept: en.dept || "", code: normalizeCode(en.code) || (en.code || "").toUpperCase(), name: en.name,
         vtype: vtype, visitDays: visitDays,
         medDays: en.med || (vtype === "medication" ? (en.visit || 0) : 0),
         memo: "", source: "import"
@@ -1311,9 +1337,9 @@
           else if(col.code==null && /(상병코드|질병코드|진단코드|KCD)/i.test(h)) col.code = idx;
           else if(col.name==null && /(주상병명|상병명|진단명|병명|질환명)/.test(h)) col.name = idx;
           else if(col.dept==null && /(진료과목|진료과)/.test(h)) col.dept = idx;
-          else if(col.form==null && /(진료형태|진료구분|구분|형태)/.test(h)) col.form = idx;
+          else if(col.form==null && /(진료유형|진료형태|진료구분|유형|구분|형태)/.test(h)) col.form = idx;
           else if(col.admit==null && /입원일수/.test(h)) col.admit = idx;
-          else if(col.visit==null && /(방문일수|내원일수|진료일수|치료일수)/.test(h)) col.visit = idx;
+          else if(col.visit==null && /(방문\(입원\)일수|입원\(외래\)일수|방문일수|내원일수|진료일수|치료일수)/.test(h)) col.visit = idx;
           else if(col.med==null && /(투약일수|조제일수|처방일수)/.test(h)) col.med = idx;
         });
         break;
@@ -1353,7 +1379,7 @@
           if(!en.code) en.code = findCode(cell);
           var s = cleanName(cell);
           if(/[가-힣]{2,}/.test(s) && !looksLikeOrg(s) && !toDateStr(s) && s.length>en.name.length) en.name = s;
-          if(/^(입원|외래|조제|검사)$/.test(s)) en.form = s;
+          if(/^(입원|외래|수술|투약|조제|검사)$/.test(s)) en.form = s;
           if(DEPTS.indexOf(s) >= 0) en.dept = s;
         });
       }
@@ -1388,7 +1414,8 @@
       if(code) rest = rest.replace(code, " ");
       var form = "";
       if(/입원/.test(rest)) form = "입원";
-      else if(/조제|약국/.test(rest)) form = "조제";
+      else if(/수술/.test(rest)) form = "수술";
+      else if(/조제|투약|약국/.test(rest)) form = "조제";
       else if(/검사/.test(rest)) form = "검사";
       else if(/외래/.test(rest)) form = "외래";
       var dept = "";
@@ -1396,7 +1423,7 @@
       var nums = (rest.match(/\d+/g)||[]).map(Number).filter(function(n){ return n>0 && n<400; });
       var chunks = rest.split(/[\s|]+/).map(cleanName).filter(function(s){
         return /[가-힣]{2,}/.test(s) && !looksLikeOrg(s) && DEPTS.indexOf(s) < 0 &&
-          !/^(입원|외래|조제|검사|방문|진료|상병|주상병|부상병)$/.test(s);
+          !/^(입원|외래|수술|투약|조제|검사|방문|진료|상병|주상병|부상병)$/.test(s);
       });
       var phrases = rest.match(/[가-힣][가-힣\s]{1,30}/g) || [];
       phrases.forEach(function(p){
@@ -1404,7 +1431,8 @@
         if(s.length>=2 && !looksLikeOrg(s)) chunks.push(s);
       });
       chunks.sort(function(a,b){ return b.length-a.length; });
-      var name = (chunks[0] || "").replace(/^(입원|외래|조제|검사)\s*/,"").trim();
+      var name = (chunks[0] || "").replace(/^(입원|외래|수술|투약|조제|검사)\s*/,"")
+        .replace(/\s*(입원|외래|수술|투약|조제|검사)\s*$/,"").trim();
       DEPTS.forEach(function(d){ name = name.replace(d, "").trim(); });
       if(!name || name.length<2) return;
       entries.push({
